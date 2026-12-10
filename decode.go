@@ -118,6 +118,24 @@ func (r *Reader) readFull(p []byte, allowEOF bool) (ok bool) {
 	return true
 }
 
+// skipChunk discards n bytes read from the underlying reader. It uses the
+// Reader's existing buffer, so the amount of memory used does not grow with
+// n. On failure, r.err is set and skipChunk returns false.
+func (r *Reader) skipChunk(n int) bool {
+	buf := r.buf
+	for n > 0 {
+		m := n
+		if m > len(buf) {
+			m = len(buf)
+		}
+		if !r.readFull(buf[:m], false) {
+			return false
+		}
+		n -= m
+	}
+	return true
+}
+
 func (r *Reader) fill() error {
 	for r.i >= r.j {
 		if !r.readFull(r.buf[:4], true) {
@@ -132,16 +150,17 @@ func (r *Reader) fill() error {
 			r.readHeader = true
 		}
 		chunkLen := int(r.buf[1]) | int(r.buf[2])<<8 | int(r.buf[3])<<16
-		if chunkLen > len(r.buf) {
-			r.err = ErrUnsupported
-			return r.err
-		}
 
 		// The chunk types are specified at
 		// https://github.com/google/snappy/blob/master/framing_format.txt
 		switch chunkType {
 		case chunkTypeCompressedData:
 			// Section 4.2. Compressed data (chunk type 0x00).
+			// Data chunks are bounded by the sizes of r.buf and r.decoded.
+			if chunkLen > len(r.buf) {
+				r.err = ErrUnsupported
+				return r.err
+			}
 			if chunkLen < checksumSize {
 				r.err = ErrCorrupt
 				return r.err
@@ -175,6 +194,10 @@ func (r *Reader) fill() error {
 
 		case chunkTypeUncompressedData:
 			// Section 4.3. Uncompressed data (chunk type 0x01).
+			if chunkLen > len(r.buf) {
+				r.err = ErrUnsupported
+				return r.err
+			}
 			if chunkLen < checksumSize {
 				r.err = ErrCorrupt
 				return r.err
@@ -225,7 +248,9 @@ func (r *Reader) fill() error {
 		}
 		// Section 4.4 Padding (chunk type 0xfe).
 		// Section 4.6. Reserved skippable chunks (chunk types 0x80-0xfd).
-		if !r.readFull(r.buf[:chunkLen], false) {
+		// These chunks carry no data that affects the decoded stream, and may
+		// be longer than r.buf, so discard them without buffering.
+		if !r.skipChunk(chunkLen) {
 			return r.err
 		}
 	}

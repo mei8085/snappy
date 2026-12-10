@@ -1008,6 +1008,152 @@ func TestReaderUncompressedDataTooLong(t *testing.T) {
 	}
 }
 
+func TestReaderSkippableChunks(t *testing.T) {
+	// "abcd", uncompressed, with its checksum, as used by the other tests.
+	const dataChunk = "\x01\x08\x00\x00\x68\x10\xe6\xb6\x61\x62\x63\x64"
+
+	// chunk builds a padding or reserved-skippable chunk of length n.
+	chunk := func(chunkType byte, n int) string {
+		return string([]byte{
+			chunkType,
+			byte(n >> 0),
+			byte(n >> 8),
+			byte(n >> 16),
+		}) + strings.Repeat("p", n)
+	}
+
+	for _, chunkType := range []byte{0x80, 0xfd, chunkTypePadding} {
+		// Sizes that are below, equal to and far above the Reader's internal
+		// buffer, which is len(r.buf) == maxEncodedLenOfMaxBlockSize+checksumSize.
+		sizes := []int{0, 1, 3, chunkHeaderSize, len(NewReader(nil).buf), len(NewReader(nil).buf) + 1, 0x20000}
+		if chunkType == chunkTypePadding {
+			// The largest chunk length representable in 3 bytes.
+			sizes = append(sizes, 0xffffff)
+		}
+		for _, n := range sizes {
+			r := NewReader(strings.NewReader(magicChunk + chunk(chunkType, n) + dataChunk))
+			got, err := ioutil.ReadAll(r)
+			if err != nil {
+				t.Errorf("chunkType=%#02x, n=%d: %v", chunkType, n, err)
+				continue
+			}
+			if got, want := string(got), "abcd"; got != want {
+				t.Errorf("chunkType=%#02x, n=%d: got %q, want %q", chunkType, n, got, want)
+				continue
+			}
+		}
+	}
+
+	// Several skippable chunks, including ones with reserved types, may appear
+	// in sequence and between data chunks.
+	r := NewReader(strings.NewReader(magicChunk +
+		chunk(0x80, 5) +
+		chunk(chunkTypePadding, 0x10000) +
+		chunk(0xfd, 3) +
+		dataChunk +
+		chunk(0x81, 0x10000) +
+		dataChunk))
+	all, err := ioutil.ReadAll(r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, want := string(all), "abcdabcd"; got != want {
+		t.Fatalf("got %q, want %q", got, want)
+	}
+
+	// The checksum of the data following a skippable chunk is still verified:
+	// a corrupted checksum must be reported.
+	bad := magicChunk + chunk(chunkTypePadding, 0x10000) +
+		"\x01\x08\x00\x00\x00\x00\x00\x00\x61\x62\x63\x64"
+	if _, err := ioutil.ReadAll(NewReader(strings.NewReader(bad))); err != ErrCorrupt {
+		t.Fatalf("bad checksum: got %v, want %v", err, ErrCorrupt)
+	}
+}
+
+func TestReaderSkippableChunkIncomplete(t *testing.T) {
+	for _, tc := range []struct {
+		desc  string
+		input string
+	}{
+		{"padding, no payload", magicChunk + "\xfe\x10\x00\x00"},
+		{"padding, partial payload", magicChunk + "\xfe\x10\x00\x00" + strings.Repeat("p", 0x10-1)},
+		{"reserved skippable, no payload", magicChunk + "\x80\x10\x00\x00"},
+		{"reserved skippable, partial payload", magicChunk + "\x80\x10\x00\x00" + strings.Repeat("p", 5)},
+		{"large padding, truncated", magicChunk + "\xfe\x00\x00\x02" + strings.Repeat("p", 0x20000-1)},
+	} {
+		if _, err := ioutil.ReadAll(NewReader(strings.NewReader(tc.input))); err != ErrCorrupt {
+			t.Errorf("%s: got %v, want %v", tc.desc, err, ErrCorrupt)
+		}
+	}
+}
+
+func TestReaderUnskippableChunk(t *testing.T) {
+	// Section 4.5: chunk types 0x02-0x7f are reserved and unskippable.
+	for _, chunkType := range []byte{0x02, 0x40, 0x7f} {
+		r := NewReader(strings.NewReader(magicChunk +
+			string([]byte{chunkType, 0x00, 0x00, 0x00}) +
+			"\x01\x08\x00\x00\x68\x10\xe6\xb6\x61\x62\x63\x64"))
+		if _, err := ioutil.ReadAll(r); err != ErrUnsupported {
+			t.Errorf("chunkType=%#02x: got %v, want %v", chunkType, err, ErrUnsupported)
+		}
+	}
+}
+
+// recordingReader records the largest buffer passed to Read, to check that the
+// Reader's skip path does not allocate buffers proportional to the skipped
+// chunk length.
+type recordingReader struct {
+	r       io.Reader
+	maxRead int
+}
+
+func (rr *recordingReader) Read(p []byte) (int, error) {
+	if len(p) > rr.maxRead {
+		rr.maxRead = len(p)
+	}
+	return rr.r.Read(p)
+}
+
+func TestReaderSkipDoesNotGrowBuffers(t *testing.T) {
+	const dataChunk = "\x01\x08\x00\x00\x68\x10\xe6\xb6\x61\x62\x63\x64"
+	build := func(n int) string {
+		return magicChunk + string([]byte{chunkTypePadding, byte(n), byte(n >> 8), byte(n >> 16)}) +
+			strings.Repeat("p", n) + dataChunk
+	}
+
+	// Two skips of very different sizes, both much larger than any internal
+	// buffer. The underlying reads must be capped by the internal buffer, so
+	// they must not grow as the skip length grows.
+	chunks := make([]*recordingReader, 2)
+	chunks[0] = &recordingReader{r: strings.NewReader(build(0x20000))}
+	chunks[1] = &recordingReader{r: strings.NewReader(build(0x200000))}
+	internalBufLen := len(NewReader(nil).buf)
+	maxReads := make([]int, len(chunks))
+	for i, rr := range chunks {
+		r := NewReader(rr)
+		beforeBuf := len(r.buf)
+		got, err := ioutil.ReadAll(r)
+		if err != nil {
+			t.Fatalf("#%d: %v", i, err)
+		}
+		if got, want := string(got), "abcd"; got != want {
+			t.Fatalf("#%d: got %q, want %q", i, got, want)
+		}
+		if len(r.buf) != beforeBuf {
+			t.Fatalf("#%d: r.buf grew from %d to %d", i, beforeBuf, len(r.buf))
+		}
+		if rr.maxRead > internalBufLen {
+			t.Fatalf("#%d: underlying read of %d bytes exceeds internal buffer of %d bytes",
+				i, rr.maxRead, internalBufLen)
+		}
+		maxReads[i] = rr.maxRead
+	}
+	if maxReads[0] != maxReads[1] {
+		t.Fatalf("underlying read size grew with skip length: %d for 128 KiB, %d for 2 MiB",
+			maxReads[0], maxReads[1])
+	}
+}
+
 func TestReaderReset(t *testing.T) {
 	gold := bytes.Repeat([]byte("All that is gold does not glitter,\n"), 10000)
 	buf := new(bytes.Buffer)
