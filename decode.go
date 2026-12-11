@@ -17,6 +17,9 @@ var (
 	ErrTooLarge = errors.New("snappy: decoded block is too large")
 	// ErrUnsupported reports that the input isn't supported.
 	ErrUnsupported = errors.New("snappy: unsupported input")
+	// ErrBudgetExceeded reports that the decoded block does not fit into the
+	// caller-provided output buffer.
+	ErrBudgetExceeded = errors.New("snappy: decoded block exceeds output buffer")
 
 	errUnsupportedLiteralLength = errors.New("snappy: unsupported literal length")
 )
@@ -71,6 +74,42 @@ func Decode(dst, src []byte) ([]byte, error) {
 		return nil, errUnsupportedLiteralLength
 	}
 	return nil, ErrCorrupt
+}
+
+// DecodeInto decodes the Snappy block in src into the caller-provided buffer
+// dst and returns the number of bytes written. Unlike Decode, it never
+// allocates an output buffer proportional to the length declared in src: if
+// the declared decoded length exceeds len(dst), it returns ErrBudgetExceeded.
+// If src is corrupt, it returns ErrCorrupt.
+//
+// On any error, no partial output is delivered and the contents of dst are
+// left unmodified. On success, the first n bytes of dst hold exactly what
+// Decode(nil, src) would return.
+//
+// The dst and src must not overlap. It is valid to pass a nil dst, in which
+// case any non-empty block fails with ErrBudgetExceeded.
+//
+// DecodeInto handles the Snappy block format, not the Snappy stream format.
+func DecodeInto(dst, src []byte) (int, error) {
+	dLen, s, err := decodedLen(src)
+	if err != nil {
+		return 0, err
+	}
+	if dLen > len(dst) {
+		return 0, ErrBudgetExceeded
+	}
+	// Decode into a scratch buffer so that a corrupt input cannot leave
+	// partial output in dst. The scratch size is bounded by len(dst), which
+	// the caller controls, never by an unchecked declared length.
+	scratch := make([]byte, dLen)
+	switch decode(scratch, src[s:]) {
+	case 0:
+		copy(dst, scratch)
+		return dLen, nil
+	case decodeErrCodeUnsupportedLiteralLength:
+		return 0, errUnsupportedLiteralLength
+	}
+	return 0, ErrCorrupt
 }
 
 // NewReader returns a new Reader that decompresses from r, using the framing

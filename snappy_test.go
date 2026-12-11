@@ -388,6 +388,162 @@ loop:
 	}
 }
 
+func TestDecodeInto(t *testing.T) {
+	// sentinel is written to dst before each call to verify that failed
+	// decodes leave the caller's buffer unmodified.
+	const sentinel = 0xa5
+	fill := func(b []byte) {
+		for i := range b {
+			b[i] = sentinel
+		}
+	}
+	checkUnmodified := func(desc string, b []byte) {
+		t.Helper()
+		for i, x := range b {
+			if x != sentinel {
+				t.Errorf("%s: dst[%d] was modified on failure: got %#02x, want %#02x", desc, i, x, sentinel)
+				return
+			}
+		}
+	}
+
+	testCases := []struct {
+		desc    string
+		input   string
+		want    string
+		wantErr error
+	}{{
+		`decodedLen=0; valid input`,
+		"\x00",
+		"",
+		nil,
+	}, {
+		`decodedLen=4; tagLiteral (4 bytes "abcd"); valid input`,
+		"\x04" + "\x0cabcd",
+		"abcd",
+		nil,
+	}, {
+		`decodedLen=13; tagLiteral (4 bytes "abcd"); tagCopy1; length=9 offset=4; valid input`,
+		"\x0d" + "\x0cabcd" + "\x15\x04",
+		"abcdabcdabcda",
+		nil,
+	}, {
+		`decodedLen=3; tagLiteral, 0-byte length; length=3; not enough src bytes`,
+		"\x03" + "\x08\xff\xff",
+		"",
+		ErrCorrupt,
+	}, {
+		`decodedLen=8; tagLiteral (4 bytes "abcd"); tagCopy1; length=4 offset=0; zero offset`,
+		"\x08" + "\x0cabcd" + "\x01\x00",
+		"",
+		ErrCorrupt,
+	}, {
+		`decodedLen=8; tagLiteral (4 bytes "abcd"); tagCopy1; length=4 offset=5; offset too large`,
+		"\x08" + "\x0cabcd" + "\x01\x05",
+		"",
+		ErrCorrupt,
+	}, {
+		`decodedLen=4; tagCopy1, 1 extra length|offset byte; not enough extra bytes`,
+		"\x04" + "\x01",
+		"",
+		ErrCorrupt,
+	}}
+
+	for _, tc := range testCases {
+		input := []byte(tc.input)
+		// Decode into a buffer exactly as large as the declared length, so
+		// that the budget check passes and corrupt inputs reach the decoder.
+		dLen, err := DecodedLen(input)
+		if err != nil {
+			t.Fatalf("%s: DecodedLen: %v", tc.desc, err)
+		}
+		dst := make([]byte, dLen)
+		fill(dst)
+		n, err := DecodeInto(dst, input)
+		if got := string(dst[:n]); got != tc.want || err != tc.wantErr {
+			t.Errorf("%s:\ngot  %q, %v\nwant %q, %v", tc.desc, got, err, tc.want, tc.wantErr)
+			continue
+		}
+		if tc.wantErr != nil {
+			checkUnmodified(tc.desc, dst)
+			continue
+		}
+		// A valid block must decode to the same bytes as Decode.
+		want, wantErr := Decode(nil, input)
+		if wantErr != nil || string(want) != string(dst[:n]) {
+			t.Errorf("%s: DecodeInto got %q, Decode got %q, %v", tc.desc, dst[:n], want, wantErr)
+		}
+		// Decoding into a buffer with extra room must leave the tail alone.
+		big := make([]byte, len(tc.want)+16)
+		fill(big)
+		n, err = DecodeInto(big, input)
+		if err != nil || n != len(tc.want) {
+			t.Errorf("%s: DecodeInto with spare capacity: got n=%d, err=%v", tc.desc, n, err)
+			continue
+		}
+		for i := len(tc.want); i < len(big); i++ {
+			if big[i] != sentinel {
+				t.Errorf("%s: DecodeInto overrun: big[%d] was modified", tc.desc, i)
+				break
+			}
+		}
+	}
+
+	// A declared length that exceeds the budget must fail with
+	// ErrBudgetExceeded and leave dst untouched, without allocating anything
+	// proportional to the declared length.
+	for _, tc := range []struct {
+		desc  string
+		input string
+	}{{
+		"declared length one more than budget",
+		"\x11" + "\x0cabcd",
+	}, {
+		"declared length 0xffffffff with tiny budget",
+		"\xff\xff\xff\xff\x0f" + "\x0cabcd",
+	}} {
+		dst := make([]byte, 16)
+		fill(dst)
+		if n, err := DecodeInto(dst, []byte(tc.input)); err != ErrBudgetExceeded || n != 0 {
+			t.Errorf("%s: got n=%d, err=%v, want n=0, ErrBudgetExceeded", tc.desc, n, err)
+		}
+		checkUnmodified(tc.desc, dst)
+	}
+
+	// A nil dst rejects any non-empty block but accepts an empty one.
+	if _, err := DecodeInto(nil, []byte("\x01\x00a")); err != ErrBudgetExceeded {
+		t.Errorf("nil dst, non-empty block: got %v, want ErrBudgetExceeded", err)
+	}
+	if n, err := DecodeInto(nil, []byte("\x00")); err != nil || n != 0 {
+		t.Errorf("nil dst, empty block: got n=%d, err=%v, want n=0, nil", n, err)
+	}
+}
+
+func TestDecodeIntoRoundtrip(t *testing.T) {
+	rng := rand.New(rand.NewSource(1))
+	for n := 0; n < 20000; n += 97 {
+		b := make([]byte, n)
+		for i := range b {
+			b[i] = uint8(rng.Intn(256))
+		}
+		src := Encode(nil, b)
+		dst := make([]byte, n)
+		got, err := DecodeInto(dst, src)
+		if err != nil {
+			t.Fatalf("n=%d: %v", n, err)
+		}
+		if got != n || !bytes.Equal(dst, b) {
+			t.Fatalf("n=%d: got %d bytes, equal=%v", n, got, bytes.Equal(dst, b))
+		}
+		// One byte short must fail with ErrBudgetExceeded.
+		if n > 0 {
+			if _, err := DecodeInto(make([]byte, n-1), src); err != ErrBudgetExceeded {
+				t.Fatalf("n=%d: short buffer: got %v, want ErrBudgetExceeded", n, err)
+			}
+		}
+	}
+}
+
 func TestDecodeCopy4(t *testing.T) {
 	dots := strings.Repeat(".", 65536)
 
