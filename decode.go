@@ -78,7 +78,7 @@ func Decode(dst, src []byte) ([]byte, error) {
 // https://github.com/google/snappy/blob/master/framing_format.txt
 func NewReader(r io.Reader) *Reader {
 	return &Reader{
-		r:       r,
+		src:     &countingReader{r: r},
 		decoded: make([]byte, maxBlockSize),
 		buf:     make([]byte, maxEncodedLenOfMaxBlockSize+checksumSize),
 	}
@@ -88,53 +88,168 @@ func NewReader(r io.Reader) *Reader {
 //
 // Reader handles the Snappy stream format, not the Snappy block format.
 type Reader struct {
-	r       io.Reader
-	err     error
+	// src is the underlying source wrapped so that the number of compressed
+	// input bytes consumed is known for first-error diagnostics.
+	src *countingReader
+
+	err  error
+	diag *DiagnosticError
+
 	decoded []byte
 	buf     []byte
 	// decoded[i:j] contains decoded bytes that have not yet been passed on.
 	i, j       int
 	readHeader bool
+
+	// chunkSeq is the number of chunk headers fully parsed so far; it is
+	// also the zero-based index of the next chunk to parse (the stream
+	// identifier is chunk 0).
+	chunkSeq int64
+	// blockSeq is the zero-based ordinal assigned to the current or next
+	// data block (chunk type 0x00 or 0x01).
+	blockSeq int64
+	// verifiedBytes is the cumulative number of output bytes from data
+	// blocks whose checksums have verified.
+	verifiedBytes int64
+}
+
+// countingReader counts the bytes read from the underlying io.Reader,
+// including bytes returned together with an error. The counter is the only
+// per-stream diagnostic state besides a few scalars; it never buffers the
+// stream.
+type countingReader struct {
+	r io.Reader
+	n int64
+}
+
+func (c *countingReader) Read(p []byte) (int, error) {
+	n, err := c.r.Read(p)
+	c.n += int64(n)
+	return n, err
 }
 
 // Reset discards any buffered data, resets all state, and switches the Snappy
 // reader to read from r. This permits reusing a Reader rather than allocating
 // a new one.
 func (r *Reader) Reset(reader io.Reader) {
-	r.r = reader
+	r.src = &countingReader{r: reader}
 	r.err = nil
+	r.diag = nil
 	r.i = 0
 	r.j = 0
 	r.readHeader = false
+	r.chunkSeq = 0
+	r.blockSeq = 0
+	r.verifiedBytes = 0
 }
 
-func (r *Reader) readFull(p []byte, allowEOF bool) (ok bool) {
-	if _, r.err = io.ReadFull(r.r, p); r.err != nil {
-		if r.err == io.ErrUnexpectedEOF || (r.err == io.EOF && !allowEOF) {
-			r.err = ErrCorrupt
-		}
-		return false
+// Err returns the terminal error from the most recent Read or ReadByte call.
+// It is nil before the first read and returns io.EOF once the stream has been
+// consumed completely. After a framing failure it returns the same
+// *DiagnosticError that Read and ReadByte return; use Diagnostic for the
+// structured first-error diagnosis.
+func (r *Reader) Err() error {
+	return r.err
+}
+
+// Diagnostic returns the first framing error diagnostic recorded by this
+// Reader, or nil if no frame failure has occurred. The returned value is the
+// same *DiagnosticError returned by Read/ReadByte after the first failure and
+// remains stable across subsequent reads until Reset is called.
+func (r *Reader) Diagnostic() *DiagnosticError {
+	return r.diag
+}
+
+// readFull reads exactly len(p) bytes from the compressed input. It returns
+// the error from io.ReadFull unchanged: io.EOF only when no bytes were read
+// and io.ErrUnexpectedEOF when a read was cut short.
+func (r *Reader) readFull(p []byte) error {
+	_, err := io.ReadFull(r.src, p)
+	return err
+}
+
+// fail records the first framing diagnostic and makes it the Reader's
+// terminal error. Existing diagnostics are never overwritten, so the first
+// failure stays the reported one. chunkIndex is the zero-based index of the
+// chunk being parsed (the stream identifier is chunk 0).
+func (r *Reader) fail(kind FrameErrorKind, chunkStart, declaredEnd int64, chunkType byte, block, chunkIndex int64, cause error) *DiagnosticError {
+	if r.diag != nil {
+		return r.diag
 	}
-	return true
+	d := &DiagnosticError{
+		Kind:          kind,
+		Type:          kind,
+		Offset:        chunkStart,
+		Position:      chunkStart,
+		End:           declaredEnd,
+		BlockIndex:    block,
+		ChunkIndex:    chunkIndex,
+		VerifiedBytes: r.verifiedBytes,
+		Consumed:      r.src.n,
+		ChunkType:     chunkType,
+		Err:           cause,
+
+		Start:       chunkStart,
+		ChunkOffset: chunkStart,
+		Block:       block,
+		BlockNum:    block,
+		ValidBytes:  r.verifiedBytes,
+		OutputBytes: r.verifiedBytes,
+	}
+	r.diag = d
+	r.err = d
+	return d
+}
+
+// failRead classifies a failed fixed-length read of a chunk header, checksum
+// or payload and records the corresponding diagnostic. The original read
+// error is retained in the error chain so callers can still match
+// io.EOF / io.ErrUnexpectedEOF with errors.Is.
+func (r *Reader) failRead(readErr error, chunkStart, declaredEnd int64, chunkType byte, block, chunkIndex int64) *DiagnosticError {
+	if errors.Is(readErr, io.EOF) || errors.Is(readErr, io.ErrUnexpectedEOF) {
+		cause := error(ErrTruncated)
+		if readErr != nil {
+			cause = errors.Join(ErrTruncated, readErr)
+		}
+		return r.fail(FrameErrorTruncated, chunkStart, declaredEnd, chunkType, block, chunkIndex, cause)
+	}
+	return r.fail(FrameErrorIO, chunkStart, declaredEnd, chunkType, block, chunkIndex, readErr)
 }
 
 func (r *Reader) fill() error {
 	for r.i >= r.j {
-		if !r.readFull(r.buf[:4], true) {
-			return r.err
+		// chunkIndex is the zero-based ordinal of the chunk about to be
+		// parsed (the stream identifier is chunk 0). chunkStart is the
+		// compressed-input offset of this chunk's 4-byte header, i.e. the
+		// beginning of the segment being parsed.
+		chunkIndex := r.chunkSeq
+		chunkStart := r.src.n
+		if err := r.readFull(r.buf[:chunkHeaderSize]); err != nil {
+			// A bare io.EOF with no bytes consumed marks a clean end of
+			// the stream at a chunk boundary.
+			if errors.Is(err, io.EOF) && r.src.n == chunkStart {
+				r.err = io.EOF
+				return r.err
+			}
+			// A partial or otherwise short header read is a truncated
+			// segment; the header type/length are unknown.
+			return r.failRead(err, chunkStart, chunkStart+chunkHeaderSize, 0, r.blockSeq, chunkIndex)
 		}
 		chunkType := r.buf[0]
+
 		if !r.readHeader {
 			if chunkType != chunkTypeStreamIdentifier {
-				r.err = ErrCorrupt
-				return r.err
+				chunkLen := int(r.buf[1]) | int(r.buf[2])<<8 | int(r.buf[3])<<16
+				return r.fail(FrameErrorCorrupt, chunkStart, chunkStart+chunkHeaderSize+int64(chunkLen), chunkType, r.blockSeq, chunkIndex, ErrCorrupt)
 			}
 			r.readHeader = true
 		}
+		r.chunkSeq++
+
 		chunkLen := int(r.buf[1]) | int(r.buf[2])<<8 | int(r.buf[3])<<16
+		declaredEnd := chunkStart + chunkHeaderSize + int64(chunkLen)
 		if chunkLen > len(r.buf) {
-			r.err = ErrUnsupported
-			return r.err
+			return r.fail(FrameErrorUnsupported, chunkStart, declaredEnd, chunkType, r.blockSeq, chunkIndex, ErrUnsupported)
 		}
 
 		// The chunk types are specified at
@@ -142,77 +257,73 @@ func (r *Reader) fill() error {
 		switch chunkType {
 		case chunkTypeCompressedData:
 			// Section 4.2. Compressed data (chunk type 0x00).
+			block := r.blockSeq
+			r.blockSeq++
 			if chunkLen < checksumSize {
-				r.err = ErrCorrupt
-				return r.err
+				return r.fail(FrameErrorTruncated, chunkStart, declaredEnd, chunkType, block, chunkIndex, ErrTruncated)
 			}
 			buf := r.buf[:chunkLen]
-			if !r.readFull(buf, false) {
-				return r.err
+			if err := r.readFull(buf); err != nil {
+				return r.failRead(err, chunkStart, declaredEnd, chunkType, block, chunkIndex)
 			}
 			checksum := uint32(buf[0]) | uint32(buf[1])<<8 | uint32(buf[2])<<16 | uint32(buf[3])<<24
 			buf = buf[checksumSize:]
 
 			n, err := DecodedLen(buf)
 			if err != nil {
-				r.err = err
-				return r.err
+				return r.fail(FrameErrorCorrupt, chunkStart, declaredEnd, chunkType, block, chunkIndex, err)
 			}
 			if n > len(r.decoded) {
-				r.err = ErrCorrupt
-				return r.err
+				return r.fail(FrameErrorCorrupt, chunkStart, declaredEnd, chunkType, block, chunkIndex, ErrCorrupt)
 			}
 			if _, err := Decode(r.decoded, buf); err != nil {
-				r.err = err
-				return r.err
+				return r.fail(FrameErrorCorrupt, chunkStart, declaredEnd, chunkType, block, chunkIndex, err)
 			}
 			if crc(r.decoded[:n]) != checksum {
-				r.err = ErrCorrupt
-				return r.err
+				return r.fail(FrameErrorChecksum, chunkStart, declaredEnd, chunkType, block, chunkIndex, ErrChecksum)
 			}
+			r.verifiedBytes += int64(n)
 			r.i, r.j = 0, n
 			continue
 
 		case chunkTypeUncompressedData:
 			// Section 4.3. Uncompressed data (chunk type 0x01).
+			block := r.blockSeq
+			r.blockSeq++
 			if chunkLen < checksumSize {
-				r.err = ErrCorrupt
-				return r.err
+				return r.fail(FrameErrorTruncated, chunkStart, declaredEnd, chunkType, block, chunkIndex, ErrTruncated)
 			}
 			buf := r.buf[:checksumSize]
-			if !r.readFull(buf, false) {
-				return r.err
+			if err := r.readFull(buf); err != nil {
+				return r.failRead(err, chunkStart, declaredEnd, chunkType, block, chunkIndex)
 			}
 			checksum := uint32(buf[0]) | uint32(buf[1])<<8 | uint32(buf[2])<<16 | uint32(buf[3])<<24
 			// Read directly into r.decoded instead of via r.buf.
 			n := chunkLen - checksumSize
 			if n > len(r.decoded) {
-				r.err = ErrCorrupt
-				return r.err
+				return r.fail(FrameErrorCorrupt, chunkStart, declaredEnd, chunkType, block, chunkIndex, ErrCorrupt)
 			}
-			if !r.readFull(r.decoded[:n], false) {
-				return r.err
+			if err := r.readFull(r.decoded[:n]); err != nil {
+				return r.failRead(err, chunkStart, declaredEnd, chunkType, block, chunkIndex)
 			}
 			if crc(r.decoded[:n]) != checksum {
-				r.err = ErrCorrupt
-				return r.err
+				return r.fail(FrameErrorChecksum, chunkStart, declaredEnd, chunkType, block, chunkIndex, ErrChecksum)
 			}
+			r.verifiedBytes += int64(n)
 			r.i, r.j = 0, n
 			continue
 
 		case chunkTypeStreamIdentifier:
 			// Section 4.1. Stream identifier (chunk type 0xff).
 			if chunkLen != len(magicBody) {
-				r.err = ErrCorrupt
-				return r.err
+				return r.fail(FrameErrorCorrupt, chunkStart, declaredEnd, chunkType, r.blockSeq, chunkIndex, ErrCorrupt)
 			}
-			if !r.readFull(r.buf[:len(magicBody)], false) {
-				return r.err
+			if err := r.readFull(r.buf[:len(magicBody)]); err != nil {
+				return r.failRead(err, chunkStart, declaredEnd, chunkType, r.blockSeq, chunkIndex)
 			}
 			for i := 0; i < len(magicBody); i++ {
 				if r.buf[i] != magicBody[i] {
-					r.err = ErrCorrupt
-					return r.err
+					return r.fail(FrameErrorCorrupt, chunkStart, declaredEnd, chunkType, r.blockSeq, chunkIndex, ErrCorrupt)
 				}
 			}
 			continue
@@ -220,13 +331,12 @@ func (r *Reader) fill() error {
 
 		if chunkType <= 0x7f {
 			// Section 4.5. Reserved unskippable chunks (chunk types 0x02-0x7f).
-			r.err = ErrUnsupported
-			return r.err
+			return r.fail(FrameErrorUnsupported, chunkStart, declaredEnd, chunkType, r.blockSeq, chunkIndex, ErrUnsupported)
 		}
 		// Section 4.4 Padding (chunk type 0xfe).
 		// Section 4.6. Reserved skippable chunks (chunk types 0x80-0xfd).
-		if !r.readFull(r.buf[:chunkLen], false) {
-			return r.err
+		if err := r.readFull(r.buf[:chunkLen]); err != nil {
+			return r.failRead(err, chunkStart, declaredEnd, chunkType, r.blockSeq, chunkIndex)
 		}
 	}
 
